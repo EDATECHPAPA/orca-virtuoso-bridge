@@ -215,3 +215,237 @@ test('panel ignores late responses, retains the preview while loading, and disab
   event({ ...base, revision: 6, screenshot: '1:100' })
   assert.equal(nodes.image.src, 'old image'); assert.equal(nodes.image.hidden, false)
 })
+
+import { createMockDaemon, generateSamplePng } from '../scripts/mock-daemon.mjs'
+import { MAX_RESPONSE_BYTES, MAX_SCREENSHOT_BYTES, IMAGE_CHUNK_CHARS } from './worker'
+
+test('times out a hung daemon cleanly and recovers on the next queued request', async () => {
+  let attempt = 0
+  const peers: import('node:net').Socket[] = []
+  const server = createServer({ allowHalfOpen: true }, socket => {
+    peers.push(socket)
+    attempt++
+    socket.resume()
+    if (attempt === 1) {
+      // Simulate a hung Virtuoso daemon that accepts TCP but never responds
+      return
+    }
+    socket.on('end', () => socket.end('\x02"recovered/cell/schematic"'))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  try {
+    const timedOut = sendSkill('127.0.0.1', port, 'hang()', { timeoutMs: 80, daemonTimeoutSec: 1 })
+    const recovered = sendSkill('127.0.0.1', port, 'ok()', { timeoutMs: 1000, daemonTimeoutSec: 1 })
+    await assert.rejects(timedOut, /Daemon timed out/)
+    assert.equal(await recovered, '"recovered/cell/schematic"')
+    assert.equal(attempt, 2)
+  } finally {
+    for (const peer of peers) peer.destroy()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('recovers cleanly when daemon abruptly drops connection mid-response', async () => {
+  let attempt = 0
+  const server = createServer({ allowHalfOpen: true }, socket => {
+    attempt++
+    socket.on('error', () => {})
+    socket.resume()
+    socket.on('end', () => {
+      if (attempt === 1) {
+        socket.write('\x02partial')
+        setTimeout(() => socket.resetAndDestroy(), 15)
+      } else {
+        socket.end('\x02"after/reset/schematic"')
+      }
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  try {
+    const first = sendSkill('127.0.0.1', port, '1', { timeoutMs: 1000 })
+    const second = sendSkill('127.0.0.1', port, '2', { timeoutMs: 1000 })
+    await assert.rejects(first)
+    assert.equal(await second, '"after/reset/schematic"')
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('rejects oversize daemon responses (> 1 MiB) and keeps queue usable', async () => {
+  let attempt = 0
+  const server = createServer({ allowHalfOpen: true }, socket => {
+    attempt++
+    socket.on('error', () => {})
+    socket.resume()
+    socket.on('end', () => {
+      if (attempt === 1) {
+        socket.end(Buffer.concat([Buffer.from([2]), Buffer.alloc(MAX_RESPONSE_BYTES + 64, 65)]))
+      } else {
+        socket.end('\x02"small/ok/schematic"')
+      }
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  try {
+    await assert.rejects(sendSkill('127.0.0.1', port, 'big()', { timeoutMs: 2000 }), /Response too large/)
+    assert.equal(await sendSkill('127.0.0.1', port, 'small()', { timeoutMs: 2000 }), '"small/ok/schematic"')
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('transitions offline -> online -> restart -> online using standalone mock daemon and sample PNG', async () => {
+  // Reserve an ephemeral port, then close it so the worker starts offline
+  const probe = await createMockDaemon({ port: 0, quiet: true })
+  const port = probe.port
+  await probe.close()
+
+  const dir = await mkdtemp(join(tmpdir(), 'orca-bridge-reconnect-'))
+  const pngPath = join(dir, 'sample.png')
+  const samplePng = generateSamplePng({ width: 96, height: 64 })
+  await writeFile(pngPath, samplePng)
+
+  const host = mockHost({
+    capabilities: ['settings:own'],
+    settings: { host: '127.0.0.1', port, screenshot: pngPath }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  let daemon: Awaited<ReturnType<typeof createMockDaemon>> | undefined
+  try {
+    // 1. Offline initially, yet local PNG screenshot still loads
+    const offline1 = await worker.request('bridge.refresh')
+    assert.equal(offline1.status, 'Offline')
+    assert.equal(offline1.cell, 'Unavailable')
+    assert.ok(offline1.diagnostic.length > 0)
+    assert.ok(offline1.screenshot.startsWith('1:'))
+    const img = await worker.request('bridge.image', { offset: 0 })
+    assert.equal(img.data, samplePng.toString('base64'))
+
+    // 2. Start mock daemon on the same port -> transitions to Online
+    daemon = await createMockDaemon({ port, cell: 'pdk/opamp/schematic', checkResult: 't', quiet: true })
+    const online1 = await worker.request('bridge.refresh')
+    assert.equal(online1.status, 'Online')
+    assert.equal(online1.cell, 'pdk/opamp/schematic')
+    assert.equal(online1.diagnostic, '')
+    const check1 = await worker.request('bridge.check')
+    assert.ok(check1.check.includes('Passed'))
+
+    // 3. Stop mock daemon (Virtuoso restart/crash) -> transitions back to Offline and resets check
+    await daemon.close()
+    daemon = undefined
+    const offline2 = await worker.request('bridge.refresh')
+    assert.equal(offline2.status, 'Offline')
+    assert.equal(offline2.cell, 'Unavailable')
+    assert.equal(offline2.check, 'Not run (cellview changed)')
+    assert.ok(offline2.diagnostic.length > 0)
+
+    // 4. Restart mock daemon with a different cellview and failing schCheck -> recovers Online
+    daemon = await createMockDaemon({ port, cell: 'pdk/lna/layout', checkResult: 'nil', quiet: true })
+    const online2 = await worker.request('bridge.refresh')
+    assert.equal(online2.status, 'Online')
+    assert.equal(online2.cell, 'pdk/lna/layout')
+    assert.equal(online2.diagnostic, '')
+    const check2 = await worker.request('bridge.check')
+    assert.ok(check2.check.includes('Failed'))
+  } finally {
+    await worker.deactivate()
+    if (daemon) await daemon.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('enforces exact 8 MiB PNG boundary, path checks, and bounded chunk transfer', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orca-bridge-png-bound-'))
+  try {
+    const exactPath = join(dir, 'exact-8mib.png')
+    const overPath = join(dir, 'over-8mib.png')
+    const pngSig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+
+    // Exact 8 MiB boundary with valid PNG header must succeed
+    const exactBytes = Buffer.alloc(MAX_SCREENSHOT_BYTES, 0x2a)
+    pngSig.copy(exactBytes)
+    await writeFile(exactPath, exactBytes)
+
+    // 8 MiB + 1 byte with valid PNG header must fail
+    const overBytes = Buffer.alloc(MAX_SCREENSHOT_BYTES + 1, 0x2a)
+    pngSig.copy(overBytes)
+    await writeFile(overPath, overBytes)
+    await assert.rejects(screenshot(overPath), /no larger than/)
+
+    // Relative paths and directories must fail
+    await assert.rejects(screenshot('relative/shot.png'), /absolute/)
+    await assert.rejects(screenshot(dir), /regular file/)
+
+    // Stream exact 8 MiB PNG through worker bridge.image in bounded chunks
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { host: '127.0.0.1', port: 1, screenshot: exactPath }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const refreshed = await worker.request('bridge.refresh')
+      assert.ok(refreshed.screenshot.startsWith('1:'))
+      const expectedB64 = exactBytes.toString('base64')
+      let assembled = ''
+      let chunks = 0
+      while (assembled.length < expectedB64.length) {
+        const part = await worker.request('bridge.image', { offset: assembled.length })
+        assert.equal(part.version, refreshed.screenshot)
+        assert.equal(part.total, expectedB64.length)
+        assert.ok(part.data.length > 0 && part.data.length <= IMAGE_CHUNK_CHARS)
+        assembled += part.data
+        chunks++
+      }
+      assert.ok(chunks > 1)
+      assert.equal(assembled, expectedB64)
+
+      // Out-of-range and non-integer offsets must be rejected
+      await assert.rejects(worker.request('bridge.image', { offset: -1 }), /Invalid screenshot offset/)
+      await assert.rejects(worker.request('bridge.image', { offset: 1.5 }), /Invalid screenshot offset/)
+      await assert.rejects(worker.request('bridge.image', { offset: Number.NaN }), /Invalid screenshot offset/)
+      await assert.rejects(worker.request('bridge.image', { offset: expectedB64.length + 1 }), /Invalid screenshot offset/)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('serializes concurrent SKILL calls in FIFO order and isolates NAK errors', async () => {
+  const order: string[] = []
+  const daemon = await createMockDaemon({
+    port: 0,
+    delayMs: 25,
+    quiet: true,
+    onRequest(payload) {
+      order.push(payload.skill)
+      if (payload.skill === 'fail()') return '\x15SKILL syntax error'
+      return `\x02"${payload.skill}"`
+    }
+  })
+  try {
+    const calls = [
+      sendSkill(daemon.host, daemon.port, 'cmd1()', { timeoutMs: 2000 }),
+      sendSkill(daemon.host, daemon.port, 'fail()', { timeoutMs: 2000 }),
+      sendSkill(daemon.host, daemon.port, 'cmd3()', { timeoutMs: 2000 }),
+      sendSkill(daemon.host, daemon.port, 'cmd4()', { timeoutMs: 2000 })
+    ]
+    const results = await Promise.allSettled(calls)
+    assert.equal(results[0].status, 'fulfilled')
+    assert.equal(results[0].value, '"cmd1()"')
+    assert.equal(results[1].status, 'rejected')
+    assert.match(String(results[1].reason), /SKILL syntax error/)
+    assert.equal(results[2].status, 'fulfilled')
+    assert.equal(results[2].value, '"cmd3()"')
+    assert.equal(results[3].status, 'fulfilled')
+    assert.equal(results[3].value, '"cmd4()"')
+    assert.deepEqual(order, ['cmd1()', 'fail()', 'cmd3()', 'cmd4()'])
+    assert.equal(daemon.getState().maxConcurrent, 1)
+  } finally {
+    await daemon.close()
+  }
+})

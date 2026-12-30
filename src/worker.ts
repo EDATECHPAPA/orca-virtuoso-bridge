@@ -5,6 +5,18 @@ import { isAbsolute } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { State } from './protocol'
 
+export const MAX_RESPONSE_BYTES = 1024 * 1024
+export const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
+export const MAX_NETLIST_BYTES = 2_000_000
+export const IMAGE_CHUNK_CHARS = 256 * 1024
+export const DEFAULT_SOCKET_TIMEOUT_MS = 11000
+export const DEFAULT_DAEMON_TIMEOUT_SEC = 10
+
+export type SendSkillOptions = {
+  timeoutMs?: number
+  daemonTimeoutSec?: number
+}
+
 export function parseResponse(raw: string): string {
   if (!raw) throw new Error('Empty daemon response')
   if (raw[0] === '\x15') throw new Error(raw.slice(1) || 'Daemon error')
@@ -14,27 +26,78 @@ export function parseResponse(raw: string): string {
 const sockets = new Set<Socket>()
 const queues = new Map<string, Promise<unknown>>()
 let socketEpoch = 0
-export function sendSkill(host: string, port: number, skill: string): Promise<string> {
+export function sendSkill(host: string, port: number, skill: string, options?: SendSkillOptions): Promise<string> {
   const key = JSON.stringify([host, port])
   const epoch = socketEpoch
   const previous = queues.get(key) || Promise.resolve()
-  const result = previous.catch(() => {}).then(() => { if (epoch !== socketEpoch) throw new Error('Worker deactivated'); return sendNow(host, port, skill) })
+  const result = previous.catch(() => {}).then(() => {
+    if (epoch !== socketEpoch) throw new Error('Worker deactivated')
+    return sendNow(host, port, skill, options)
+  })
   queues.set(key, result)
   void result.finally(() => { if (queues.get(key) === result) queues.delete(key) }).catch(() => {})
   return result
 }
-function sendNow(host: string, port: number, skill: string): Promise<string> {
+function sendNow(host: string, port: number, skill: string, options?: SendSkillOptions): Promise<string> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_SOCKET_TIMEOUT_MS
+  const daemonTimeoutSec = options?.daemonTimeoutSec ?? DEFAULT_DAEMON_TIMEOUT_SEC
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return Promise.reject(new Error('Invalid socket timeout'))
+  }
   return new Promise((resolve, reject) => {
     const socket = createConnection({ host, port, allowHalfOpen: true })
     sockets.add(socket)
     const chunks: Buffer[] = []
     let size = 0
-    const deadline = setTimeout(() => socket.destroy(new Error('Daemon timed out')), 11000)
-    socket.on('connect', () => socket.end(JSON.stringify({ skill, timeout: 10 })))
-    socket.on('data', (chunk: Buffer) => { size += chunk.length; if (size > 1024 * 1024) socket.destroy(new Error('Response too large')); else chunks.push(chunk) })
-    socket.on('error', reject)
-    socket.on('end', () => { try { resolve(parseResponse(new TextDecoder('utf-8', { fatal: false }).decode(Buffer.concat(chunks)))) } catch (e) { reject(e) } })
-    socket.on('close', () => { clearTimeout(deadline); sockets.delete(socket) })
+    let settled = false
+    let remoteEnded = false
+    const settle = (finish: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(deadline)
+      sockets.delete(socket)
+      finish()
+    }
+    const deadline = setTimeout(() => {
+      const err = new Error('Daemon timed out')
+      settle(() => reject(err))
+      socket.destroy()
+    }, timeoutMs)
+    socket.on('connect', () => {
+      if (!settled && !socket.destroyed) {
+        socket.end(JSON.stringify({ skill, timeout: daemonTimeoutSec }))
+      }
+    })
+    socket.on('data', (chunk: Buffer) => {
+      if (settled) return
+      size += chunk.length
+      if (size > MAX_RESPONSE_BYTES) {
+        const err = new Error('Response too large')
+        settle(() => reject(err))
+        socket.destroy()
+      } else {
+        chunks.push(chunk)
+      }
+    })
+    socket.on('error', (err) => {
+      settle(() => reject(err))
+    })
+    socket.on('end', () => {
+      remoteEnded = true
+    })
+    socket.on('close', (hadError) => {
+      if (settled) return
+      if (hadError || !remoteEnded) {
+        settle(() => reject(new Error('Daemon closed connection unexpectedly')))
+        return
+      }
+      try {
+        const decoded = parseResponse(new TextDecoder('utf-8', { fatal: false }).decode(Buffer.concat(chunks)))
+        settle(() => resolve(decoded))
+      } catch (e) {
+        settle(() => reject(e))
+      }
+    })
   })
 }
 async function readBounded(path: string, limit: number): Promise<Buffer> {
@@ -56,7 +119,7 @@ async function readBounded(path: string, limit: number): Promise<Buffer> {
 }
 export async function screenshot(path: string): Promise<string> {
   if (!path) return ''
-  const bytes = await readBounded(path, 8 * 1024 * 1024)
+  const bytes = await readBounded(path, MAX_SCREENSHOT_BYTES)
   if (!bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new Error('Screenshot is not a PNG')
   return bytes.toString('base64')
 }
@@ -68,7 +131,13 @@ export function compare(a: string, b: string): string {
   return a.replace(/\r\n/g, '\n') === b.replace(/\r\n/g, '\n') ? 'Files match (text comparison).' : 'Files differ (text comparison; not an electrical equivalence check).'
 }
 let stop: (() => void) | undefined
-export function deactivate() { socketEpoch++; stop?.(); stop = undefined; for (const socket of sockets) socket.destroy(new Error('Worker deactivated')) }
+export function deactivate() {
+  socketEpoch++
+  stop?.()
+  stop = undefined
+  for (const socket of Array.from(sockets)) socket.destroy(new Error('Worker deactivated'))
+  sockets.clear()
+}
 export default function activate(orca: OrcaWorkerApi): void {
   deactivate()
   let active = true
@@ -93,14 +162,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.cell = cell
     } catch (e) {
       if (state.status !== 'Offline' || state.cell !== 'Unavailable') cellGeneration++
-      state.status = 'Offline'; state.cell = 'Unavailable'; state.check = 'Not run (cellview changed)'; state.diagnostic = String(e).slice(0, 4096)
+      state.status = 'Offline'; state.cell = 'Unavailable'; state.check = 'Not run (cellview changed)'; state.diagnostic = errorText(e).slice(0, 4096)
     }
     try {
       const settings = await orca.settings.get()
       if (typeof settings.screenshot === 'string' && settings.screenshot) {
-        try { const next = await screenshot(settings.screenshot); if (next !== image) { image = next; state.screenshot = `${++imageVersion}:${image.length}` } } catch (e) { state.diagnostic = [state.diagnostic, `Screenshot: ${String(e)}`].filter(Boolean).join('; ').slice(0, 4096) }
+        try { const next = await screenshot(settings.screenshot); if (next !== image) { image = next; state.screenshot = `${++imageVersion}:${image.length}` } } catch (e) { state.diagnostic = [state.diagnostic, `Screenshot: ${errorText(e)}`].filter(Boolean).join('; ').slice(0, 4096) }
       } else if (image) { image = ''; state.screenshot = '' }
-    } catch (e) { state.diagnostic = [state.diagnostic, `Screenshot: ${String(e)}`].filter(Boolean).join('; ').slice(0, 4096) }
+    } catch (e) { state.diagnostic = [state.diagnostic, `Screenshot: ${errorText(e)}`].filter(Boolean).join('; ').slice(0, 4096) }
     if (!active) return state
     await orca.host.call('statusBar.update', { id: 'bridge', text: (state.status === 'Online' ? `Virtuoso ${state.cell}` : 'Virtuoso offline').slice(0,64), tone: state.status === 'Online' ? 'success' : 'warning', tooltip: `${state.endpoint} ${state.diagnostic}`.slice(0,256) }).catch(() => {})
     if (active) orca.panels.post('bridge.changed', snapshot())
@@ -114,7 +183,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('bridge.image', (input) => {
     const offset = (input as { offset?: unknown })?.offset
     if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > image.length) throw new Error('Invalid screenshot offset')
-    return { data: image.slice(offset, offset + 256 * 1024), total: image.length, version: state.screenshot }
+    return { data: image.slice(offset, offset + IMAGE_CHUNK_CHARS), total: image.length, version: state.screenshot }
   })
   orca.panels.handle('bridge.check', async () => {
     const generation = cellGeneration
@@ -134,7 +203,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const s = await orca.settings.get(); const paths = [String(s.netlistA || ''), String(s.netlistB || '')]
       if (paths.some(p => !p)) throw new Error('Configure both local netlist paths in Settings')
-      const [a,b] = await Promise.all(paths.map(async p => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await readBounded(p, 2000000)))); state.comparison = compare(a,b)
+      const [a,b] = await Promise.all(paths.map(async p => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await readBounded(p, MAX_NETLIST_BYTES)))); state.comparison = compare(a,b)
     } catch (e) { state.comparison = `Error: ${errorText(e)}`.slice(0, 4096) }
     return snapshot()
   })
