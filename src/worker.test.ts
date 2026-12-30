@@ -254,9 +254,8 @@ test('recovers cleanly when daemon abruptly drops connection mid-response', asyn
     socket.resume()
     socket.on('end', () => {
       if (attempt === 1) {
-        socket.write('\x02partial', () => {
-          socket.resetAndDestroy()
-        })
+        socket.write('\x02partial')
+        setTimeout(() => socket.resetAndDestroy(), 15)
       } else {
         socket.end('\x02"after/reset/schematic"')
       }
