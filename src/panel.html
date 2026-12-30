@@ -1,0 +1,51 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+body { margin: 0; padding: 14px; font: 13px var(--orca-font-sans), sans-serif; color: var(--orca-foreground); background: var(--orca-background); }
+h1 { font-size: 17px; } h2 { font-size: 14px; margin-top: 20px; } p { overflow-wrap: anywhere; }
+button { color: var(--orca-primary-foreground); background: var(--orca-primary); border: 0; border-radius: 5px; padding: 7px 10px; cursor: pointer; }
+img { max-width: 100%; height: auto; } #diagnostic { color: var(--orca-destructive); white-space: pre-wrap; }
+</style></head><body>
+<h1>Virtuoso Bridge</h1><button id="refresh">Refresh</button>
+<p id="status">Connecting…</p><p id="diagnostic"></p><p id="cell">Lib / Cell / View: unavailable</p>
+<h2>schCheck</h2><p id="check">Not run</p><button id="run-check">Run schCheck</button>
+<h2>Netlist comparison</h2><p id="comparison">Not run</p><button id="compare">Compare local netlists</button>
+<h2>Screenshot</h2><p id="no-image">Configure a local PNG path in plugin settings.</p><img id="image" alt="Virtuoso screenshot" hidden>
+<p>Configure endpoint and file paths in Orca Settings → Plugins → Virtuoso Bridge.</p>
+<script>
+const el = id => document.getElementById(id)
+let imageKey = null
+let imageGeneration = 0
+async function loadImage(key) {
+  const generation = ++imageGeneration
+  const image = el('image')
+  if (!key) { image.removeAttribute('src'); image.hidden = true; el('no-image').hidden = false; return }
+  try {
+    const total = Number(key.split(':')[1])
+    let data = ''
+    do {
+      const part = await orca.plugin.request('bridge.image', { offset: data.length })
+      if (generation !== imageGeneration || part.total !== total || part.version !== key || !part.data) return
+      data += part.data
+    } while (data.length < total)
+    if (generation === imageGeneration && /^[A-Za-z0-9+/=]+$/.test(data)) { image.src = 'data:image/png;base64,' + data; image.hidden = false; el('no-image').hidden = true }
+  } catch (error) { if (generation === imageGeneration) el('diagnostic').textContent = `Screenshot: ${String(error)}` }
+}
+let revision = -1
+function render(s) {
+  if ((s.revision ?? 0) < revision) return
+  revision = s.revision ?? 0
+  el('status').textContent = `${s.status} · ${s.endpoint || 'Endpoint unavailable'}`
+  el('diagnostic').textContent = s.diagnostic || ''
+  el('cell').textContent = `Lib / Cell / View: ${s.cell}`
+  el('check').textContent = s.check
+  el('comparison').textContent = s.comparison
+  if (s.screenshot !== imageKey) { imageKey = s.screenshot; void loadImage(imageKey) }
+
+}
+async function run(action, button) { if (button.disabled) return; button.disabled = true; try { render(await orca.plugin.request(action)) } catch (error) { el('status').textContent = 'Degraded'; el('diagnostic').textContent = String(error) } finally { button.disabled = false } }
+el('refresh').addEventListener('click', () => { void run('bridge.refresh', el('refresh')) })
+el('run-check').addEventListener('click', () => { void run('bridge.check', el('run-check')) })
+el('compare').addEventListener('click', () => { void run('bridge.compare', el('compare')) })
+orca.plugin.on('bridge.changed', render)
+void run('bridge.refresh', el('refresh'))
+</script></body></html>

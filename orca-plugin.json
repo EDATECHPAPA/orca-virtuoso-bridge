@@ -1,0 +1,72 @@
+{
+  "manifestVersion": 2,
+  "id": "virtuoso-bridge-panel",
+  "name": "Virtuoso Bridge",
+  "version": "0.1.0",
+  "description": "Monitor and inspect a local Virtuoso Bridge daemon.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "bridge",
+        "title": "Virtuoso Bridge",
+        "icon": "plug",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bridge",
+        "text": "Virtuoso offline",
+        "icon": "plug",
+        "tone": "warning"
+      }
+    ],
+    "settings": [
+      {
+        "key": "host",
+        "title": "Daemon host",
+        "type": "string",
+        "default": "127.0.0.1"
+      },
+      {
+        "key": "port",
+        "title": "Daemon port",
+        "type": "integer",
+        "default": 65432,
+        "minimum": 1,
+        "maximum": 65535
+      },
+      {
+        "key": "screenshot",
+        "title": "Local screenshot PNG path",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "netlistA",
+        "title": "First local netlist path",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "netlistB",
+        "title": "Second local netlist path",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  },
+  "license": "MIT",
+  "repository": "https://github.com/EDATECHPAPA/orca-virtuoso-bridge"
+}
