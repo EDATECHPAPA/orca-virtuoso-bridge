@@ -1,0 +1,49 @@
+name: Validate & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: TypeScript, Manifest & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install CI TypeScript toolchain
+        run: npm install --no-save --no-package-lock typescript @types/node
+
+      - name: Validate manifest and mock daemon CLI
+        run: |
+          node .github/ci/validate-manifest.mjs
+          node scripts/mock-daemon.mjs --help
+
+      - name: Type-check TypeScript sources
+        run: npx tsc --noEmit -p .github/ci/tsconfig.json
+
+      - name: Run unit tests (worker + mock daemon)
+        run: |
+          node --test scripts/mock-daemon.test.mjs
+          node --import ./.github/ci/orca-loader.mjs --test src/worker.test.ts
+
+      - name: Run Orca CLI plugin checks (when available)
+        run: |
+          if command -v orca >/dev/null 2>&1; then
+            orca plugin validate .
+            orca plugin check .
+            orca plugin test .
+          else
+            echo "orca CLI not installed on runner; completed standalone manifest, TypeScript, and unit test verification."
+          fi
