@@ -50,6 +50,7 @@ function sendNow(host: string, port: number, skill: string, options?: SendSkillO
     const chunks: Buffer[] = []
     let size = 0
     let settled = false
+    let remoteEnded = false
     const settle = (finish: () => void) => {
       if (settled) return
       settled = true
@@ -82,17 +83,19 @@ function sendNow(host: string, port: number, skill: string, options?: SendSkillO
       settle(() => reject(err))
     })
     socket.on('end', () => {
+      remoteEnded = true
+    })
+    socket.on('close', (hadError) => {
       if (settled) return
+      if (hadError || !remoteEnded) {
+        settle(() => reject(new Error('Daemon closed connection unexpectedly')))
+        return
+      }
       try {
         const decoded = parseResponse(new TextDecoder('utf-8', { fatal: false }).decode(Buffer.concat(chunks)))
         settle(() => resolve(decoded))
       } catch (e) {
         settle(() => reject(e))
-      }
-    })
-    socket.on('close', () => {
-      if (!settled) {
-        settle(() => reject(new Error('Daemon closed connection unexpectedly')))
       }
     })
   })
