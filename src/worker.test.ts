@@ -145,7 +145,7 @@ test('serializes slow refresh and check and resets check when the cell changes',
   const server = createServer({ allowHalfOpen: true }, socket => {
     concurrent++; max = Math.max(max, concurrent); let raw = ''
     socket.on('data', c => { raw += c })
-    socket.on('end', () => setTimeout(() => { concurrent--; socket.end(JSON.parse(raw).skill.includes('schCheck') ? `\x02${cell}|t` : `\x02${cell}`) }, slow ? 6000 : 1))
+    socket.on('end', () => setTimeout(() => { concurrent--; socket.end(JSON.parse(raw).skill.includes('schCheck') ? `\x02${cell}|t` : `\x02${cell}`) }, slow ? 4000 : 1))
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const host = mockHost({ capabilities: ['settings:own'], settings: { host: '127.0.0.1', port: (server.address() as {port:number}).port } })
@@ -448,4 +448,41 @@ test('serializes concurrent SKILL calls in FIFO order and isolates NAK errors', 
   } finally {
     await daemon.close()
   }
+})
+
+test('refresh scheduler backs off, resets on recovery and manual refresh, and stops', async () => {
+  let callback: (() => void) | undefined
+  let scheduled = 0
+  let clears = 0
+  let status: 'Online' | 'Offline' = 'Offline'
+  const timers = {
+    set: ((fn: () => void, ms: number) => { callback = fn; scheduled = ms; return 1 }) as unknown as typeof setTimeout,
+    clear: (() => { clears++; callback = undefined }) as typeof clearTimeout,
+  }
+  const scheduler = workerModule.createRefreshScheduler(async () => ({ status } as import('./protocol').State), timers)
+  await scheduler.run(); assert.equal(scheduled, 30000)
+  for (const expected of [60000, 120000, 240000, 300000, 300000]) {
+    callback?.(); await new Promise(resolve => setTimeout(resolve, 0)); assert.equal(scheduled, expected)
+  }
+  status = 'Online'; callback?.(); await new Promise(resolve => setTimeout(resolve, 0)); assert.equal(scheduled, 30000)
+  status = 'Offline'; await scheduler.run(); await scheduler.run(); assert.equal(scheduled, 60000)
+  await scheduler.run(true); assert.equal(scheduled, 30000)
+  scheduler.stop(); assert.equal(callback, undefined); assert.ok(clears > 0)
+})
+
+test('queued requests time out while waiting and never reach the daemon', async () => {
+  let calls = 0
+  const server = createServer({ allowHalfOpen: true }, socket => {
+    calls++; socket.resume(); socket.on('end', () => setTimeout(() => socket.end('\x02done'), 120))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = (server.address() as { port: number }).port
+    const first = sendSkill('127.0.0.1', port, 'first', { timeoutMs: 500 })
+    const second = sendSkill('127.0.0.1', port, 'second', { timeoutMs: 30 })
+    await assert.rejects(second)
+    assert.equal(await first, 'done')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(calls, 1)
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
 })

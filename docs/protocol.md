@@ -11,7 +11,7 @@
 | Request framing | Single UTF-8 JSON object, followed by client write-side half-close (`FIN`) |
 | Response framing | 1-byte ASCII control marker (`0x02` or `0x15`) + UTF-8 payload, followed by server close (`FIN`) |
 | Max response size | `1 MiB` (`1,048,576` bytes) |
-| Default timeouts | `10 s` requested in JSON payload (`timeout: 10`); `11 s` (`11,000 ms`) client socket deadline |
+| Default timeouts | `10 s` requested in JSON payload (`timeout: 10`); `11 s` (`11,000 ms`) total client deadline including queue wait |
 
 ### Request Format
 
@@ -41,7 +41,7 @@ If the daemon closes or resets the socket before sending a complete response, or
 
 ## Built-in SKILL Requests
 
-### 1. Active Cellview Probe (`bridge.refresh` & 30s Polling)
+### 1. Active Cellview Probe (`bridge.refresh` & Adaptive Polling)
 
 ```lisp
 let((c) c=geGetEditCellView() if(c then sprintf(nil "%s/%s/%s" c~>libName c~>cellName c~>viewName) else "NO_CELLVIEW"))
