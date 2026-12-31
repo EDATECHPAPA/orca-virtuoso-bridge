@@ -29,7 +29,7 @@ Then in Orca:
    The daemon accepts SKILL commands and must only bind to `127.0.0.1`—never expose it to untrusted networks.
 3. Install this repository as an Orca plugin and approve the trusted worker and `settings:own` capability when prompted.
 4. Configure **Daemon host** and **Daemon port** in **Orca Settings → Plugins → Virtuoso Bridge** (defaults: `127.0.0.1:65432`).
-5. Open **Virtuoso Bridge** in the right sidebar. The worker polls every 30 seconds; use **Refresh** for an immediate update.
+5. Open **Virtuoso Bridge** in the right sidebar. The worker polls every 30 seconds while online and backs off to at most 300 seconds when offline; use **Refresh** for an immediate update.
 
 ## Protocol Overview (`\x02` / `\x15` TCP Socket)
 

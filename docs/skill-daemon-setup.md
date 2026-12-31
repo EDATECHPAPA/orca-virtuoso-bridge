@@ -2,7 +2,7 @@
 
 This guide covers:
 1. Connecting `orca-virtuoso-bridge` to a real Cadence Virtuoso CIW session (local or remote over SSH).
-2. Implementing or adapting a SKILL IPC bridge daemon speaking the `\x02`/`\x15` protocol.
+2. Understanding the RAMIC daemon TCP and Virtuoso IPC protocols.
 3. Testing offline-to-online transitions, `schCheck`, and PNG screenshot loading locally without Cadence Virtuoso using `scripts/mock-daemon.mjs`.
 
 ## Architecture
@@ -41,56 +41,15 @@ This guide covers:
 
 ### 1. Start the Bridge Daemon in Virtuoso
 
-If you already use **Virtuoso Bridge Lite** (RAMIC daemon), start it in your Virtuoso CIW per that project's instructions and note its listening TCP port (default `65432`, or a per-user port on shared Linux EDA servers).
+Install and configure Virtuoso Bridge Lite according to its own setup instructions. Run `virtuoso-bridge start`, then execute the CIW `load(...)` command printed by that tool. Check `virtuoso-bridge status` and note the daemon port. The setup loads `ramic_bridge.il`, which starts the daemon as a child of Virtuoso through `ipcBeginProcess`. Its Python daemon receives **positional** bind host and port arguments; it is not a standalone SKILL evaluator and needs the Virtuoso IPC connection.
 
-If you are deploying your own lightweight bridge inside a Cadence Virtuoso environment, the daemon needs two small pieces:
+For a direct RAMIC setup, configure `RB_DAEMON_PATH`, `RB_PYTHON_PATH`, and `RB_PORT` before loading the supplied `ramic_bridge.il`; use the RAMIC monitor to select Local and restart the daemon: the supplied loader defaults `RBLocal` to `nil` (all interfaces). The loader invokes the Python daemon with the bind address and port as positional arguments, equivalent to `python3 ramic_bridge_daemon_3.py 127.0.0.1 65432` in its IPC process command. Running that command directly in a terminal does not establish the Virtuoso IPC handlers.
 
-#### (a) Virtuoso SKILL side (`bridge_init.il`)
+### Wire protocol
 
-Load this in your Virtuoso CIW (or `.cdsinit`) to spawn a local bridge helper process and evaluate incoming SKILL expressions safely with `errsetstring`:
+The worker opens a TCP connection and sends UTF-8 JSON such as `{"skill":"1+1","timeout":10}`, then half-closes its write side so the daemon sees EOF while the client can still receive a reply. The daemon sends the SKILL expression through its stdout to Virtuoso. Virtuoso evaluates it and replies over IPC with a leading STX (`0x02`) for success or NAK (`0x15`) for failure, followed by the payload and the RS (`0x1e`) terminator. The daemon removes the IPC terminator and returns the marker and payload over TCP, then closes the connection. The worker reads until close and accepts STX or reports NAK as an error. The worker's default total request deadline is 11 seconds, including time spent queued; the JSON daemon timeout is 10 seconds.
 
-```lisp
-;; Minimal reference SKILL IPC loop for Virtuoso CIW.
-;; Expects the helper process to send one single-line SKILL expression per request
-;; and replies on stdout with:
-;;   OK:<result>\n   or   ERR:<message>\n
-procedure(orcaBridgeDataHandler(cid data)
-  let((trimmed res msg)
-    trimmed = pcreReplace(pcreCompile("[\\r\\n]+$") data "" 0)
-    when(strlen(trimmed) > 0
-      res = errsetstring(trimmed t)
-      if(res then
-        ipcWriteProcess(cid sprintf(nil "OK:%L\n" car(res)))
-      else
-        msg = if(errset.errset sprintf(nil "%L" errset.errset) "SKILL evaluation error")
-        ipcWriteProcess(cid sprintf(nil "ERR:%s\n" msg))
-      )
-    )
-  )
-)
-
-procedure(orcaBridgeStart(@optional (port 65432))
-  ipcBeginProcess(
-    sprintf(nil "python3 /path/to/virtuoso_bridge_daemon.py --host 127.0.0.1 --port %d" port)
-    ""
-    'orcaBridgeDataHandler
-    nil
-    nil
-    "/tmp/orca-virtuoso-bridge.log"
-  )
-)
-```
-
-#### (b) Local TCP Bridge Contract (`virtuoso_bridge_daemon.py`)
-
-The child process launched by `ipcBeginProcess`:
-1. Listens on `127.0.0.1:<port>` (loopback only!).
-2. Accepts one TCP connection at a time (serialized to match Virtuoso CIW's single-threaded evaluator).
-3. Reads until client EOF (`FIN`), parses JSON `{"skill": "...", "timeout": 10}`.
-4. Writes the single-line SKILL expression to `stdout` (which Virtuoso delivers to `orcaBridgeDataHandler`), then reads the `OK:...` or `ERR:...` reply from `stdin` within `timeout` seconds.
-5. Sends `\x02<result>` on `OK:` or `\x15<error>` on `ERR:` / timeout, then closes the client TCP socket (`FIN`).
-
-See [docs/protocol.md](./protocol.md) for the exact wire format and SKILL queries sent by Orca.
+The bundled mock implements the TCP-facing contract, not the Virtuoso IPC process. See [protocol.md](./protocol.md) for the queries and a manual probe.
 
 ### 2. SSH Port Forwarding (Remote EDA Servers)
 
@@ -139,7 +98,7 @@ node scripts/mock-daemon.mjs \
    - Open the **Virtuoso Bridge** sidebar in Orca: status shows `Offline`, while the PNG preview still loads cleanly.
 2. **Test Offline → Online transition**:
    - Start `node scripts/mock-daemon.mjs --screenshot /tmp/virtuoso-mock.png`.
-   - Click **Refresh** (or wait up to 30 seconds for the automatic poll).
+   - Click **Refresh** (or wait for the automatic retry; consecutive offline failures increase the delay from 30 seconds to 60, 120, 240, and at most 300 seconds).
    - Status bar switches to `Virtuoso analogLib/inv_x1/schematic` and the panel turns `Online`.
    - Click **Run schCheck** → shows `Passed (schCheck returned t)`.
 3. **Test `schCheck` failure and latency**:
@@ -174,5 +133,5 @@ node scripts/mock-daemon.mjs \
    `nc -zv 127.0.0.1 65432` (or run the Node probe in [docs/protocol.md](./protocol.md#quick-manual-protocol-probe)).
 2. **Check the SSH tunnel**: verify `ssh -N -L 65432:127.0.0.1:<remote-port> ...` is still running and matches Orca's **Daemon port**.
 3. **Check per-user port mismatch**: some Virtuoso Bridge setups use a non-default port instead of `65432`.
-4. **Check Virtuoso CIW responsiveness**: if Virtuoso is blocked in a modal dialog or long simulation, requests will hit the `11 s` socket timeout (`Daemon timed out`) and automatically recover once CIW becomes idle.
+4. **Check Virtuoso CIW responsiveness**: if Virtuoso is blocked in a modal dialog or long simulation, requests can hit the `11 s` total request timeout (`Daemon timed out`) and automatically recover once CIW becomes idle.
 5. **Isolate plugin vs. Virtuoso issues**: temporarily stop your SSH tunnel and run `node scripts/mock-daemon.mjs` on the configured port to confirm the Orca plugin connects properly.

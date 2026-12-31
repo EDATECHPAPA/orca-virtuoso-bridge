@@ -27,16 +27,27 @@ const sockets = new Set<Socket>()
 const queues = new Map<string, Promise<unknown>>()
 let socketEpoch = 0
 export function sendSkill(host: string, port: number, skill: string, options?: SendSkillOptions): Promise<string> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_SOCKET_TIMEOUT_MS
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.reject(new Error('Invalid socket timeout'))
   const key = JSON.stringify([host, port])
   const epoch = socketEpoch
+  const deadline = Date.now() + timeoutMs
+  let expired = false
+  let timer: ReturnType<typeof setTimeout>
   const previous = queues.get(key) || Promise.resolve()
-  const result = previous.catch(() => {}).then(() => {
+  const operation = previous.catch(() => {}).then(() => {
     if (epoch !== socketEpoch) throw new Error('Worker deactivated')
-    return sendNow(host, port, skill, options)
+    const remaining = deadline - Date.now()
+    if (expired || remaining <= 0) throw new Error('Daemon timed out')
+    return sendNow(host, port, skill, { ...options, timeoutMs: remaining })
   })
-  queues.set(key, result)
-  void result.finally(() => { if (queues.get(key) === result) queues.delete(key) }).catch(() => {})
-  return result
+  // Keep the serialization chain until the operation has actually finished.
+  queues.set(key, operation)
+  void operation.finally(() => { if (queues.get(key) === operation) queues.delete(key) }).catch(() => {})
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { expired = true; reject(new Error('Daemon timed out')) }, timeoutMs)
+  })
+  return Promise.race([operation, timeout]).finally(() => clearTimeout(timer))
 }
 function sendNow(host: string, port: number, skill: string, options?: SendSkillOptions): Promise<string> {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_SOCKET_TIMEOUT_MS
@@ -130,6 +141,33 @@ export function parseCheck(output: string): string {
 export function compare(a: string, b: string): string {
   return a.replace(/\r\n/g, '\n') === b.replace(/\r\n/g, '\n') ? 'Files match (text comparison).' : 'Files differ (text comparison; not an electrical equivalence check).'
 }
+export function createRefreshScheduler(refresh: () => Promise<State>, timers = { set: setTimeout, clear: clearTimeout }) {
+  let delay = 30000
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let active = true
+  let generation = 0
+  async function run(manual = false) {
+    if (!active) return
+    if (manual) delay = 30000
+    if (timer !== undefined) timers.clear(timer)
+    timer = undefined
+    const current = ++generation
+    try {
+      const state = await refresh()
+      if (!active || current !== generation) return
+      if (state.status === 'Online') delay = 30000
+      const nextDelay = delay
+      if (state.status === 'Offline') delay = Math.min(delay * 2, 300000)
+      timer = timers.set(() => { void run() }, nextDelay)
+    } catch {
+      if (!active || current !== generation) return
+      const nextDelay = delay
+      delay = Math.min(delay * 2, 300000)
+      timer = timers.set(() => { void run() }, nextDelay)
+    }
+  }
+  return { run, stop: () => { active = false; generation++; if (timer !== undefined) timers.clear(timer) } }
+}
 let stop: (() => void) | undefined
 export function deactivate() {
   socketEpoch++
@@ -179,7 +217,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!refreshFlight) refreshFlight = doRefresh().finally(() => { refreshFlight = undefined })
     return refreshFlight
   }
-  orca.panels.handle('bridge.refresh', refresh)
+  const scheduler = createRefreshScheduler(refresh)
+  orca.panels.handle('bridge.refresh', async () => { void scheduler.run(true); return refresh() })
   orca.panels.handle('bridge.image', (input) => {
     const offset = (input as { offset?: unknown })?.offset
     if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > image.length) throw new Error('Invalid screenshot offset')
@@ -207,7 +246,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch (e) { state.comparison = `Error: ${errorText(e)}`.slice(0, 4096) }
     return snapshot()
   })
-  void refresh().catch(() => {})
-  const timer = setInterval(() => { void refresh().catch(() => {}) }, 30000)
-  stop = () => { active = false; clearInterval(timer) }
+  void scheduler.run()
+  stop = () => { active = false; scheduler.stop() }
 }
